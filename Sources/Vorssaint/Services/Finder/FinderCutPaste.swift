@@ -79,6 +79,9 @@ final class FinderCutPaste: ObservableObject {
     private var panel: NSPanel?
     private var resultDismiss: DispatchWorkItem?
     private var operationGeneration = 0
+    /// The cut Finder was asked to move from a menu. It is still Finder's to
+    /// move while this matches `operationGeneration`.
+    private var finderMoveGeneration: Int?
     private var moveInProgress = false
     private var cutPasteEnabled = false
     private var showHUD = true
@@ -341,7 +344,13 @@ final class FinderCutPaste: ObservableObject {
             let count = NSPasteboard.general.changeCount
             if hasCut, count == markedChangeCount {
                 guard cutPasteEnabled, confirm(consume: true) else { return }
-                if !moveInProgress { pasteAsync() }
+                if finderMoveGeneration == generation {
+                    // Finder may still be moving these files, or the person
+                    // canceled it. Finder can tell, so the paste goes to it.
+                    postFinderMove(to: finder)
+                } else if !moveInProgress {
+                    pasteAsync()
+                }
                 return
             }
             let pasteImage = canPasteImage
@@ -378,10 +387,26 @@ final class FinderCutPaste: ObservableObject {
               NSPasteboard.general.changeCount == markedChangeCount,
               isCurrent(finder: finder, generation: generation), commit(true)
         else { return }
+        // A retry after a canceled move keeps the watch it already has.
+        if finderMoveGeneration != generation {
+            finderMoveGeneration = generation
+            watchFinderMove(generation: generation)
+        }
         // Off the main thread, so the tap is not held while Finder answers.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             _ = AXUIElementPerformAction(moveItem, kAXPressAction as CFString)
-            DispatchQueue.main.async { self?.watchFinderMove(generation: generation) }
+        }
+    }
+
+    /// ⌥⌘V, Finder's own shortcut for Move Item Here.
+    private func postFinderMove(to finder: NSRunningApplication) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.userData = Self.syntheticPasteMarker
+        let paste = CGKeyCode(FinderCutPasteKeySupport.keyCode(for: .paste))
+        for keyDown in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: paste, keyDown: keyDown)
+            event?.flags = [.maskCommand, .maskAlternate]
+            event?.postToPid(finder.processIdentifier)
         }
     }
 

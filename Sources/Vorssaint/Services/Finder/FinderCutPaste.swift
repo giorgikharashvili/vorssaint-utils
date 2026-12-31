@@ -347,7 +347,7 @@ final class FinderCutPaste: ObservableObject {
                 if finderMoveGeneration == generation {
                     // Finder may still be moving these files, or the person
                     // canceled it. Finder can tell, so the paste goes to it.
-                    postFinderMove(to: finder)
+                    moveWithFinder(pid: finder.processIdentifier)
                 } else if !moveInProgress {
                     pasteAsync()
                 }
@@ -398,16 +398,51 @@ final class FinderCutPaste: ObservableObject {
         }
     }
 
-    /// ⌥⌘V, Finder's own shortcut for Move Item Here.
-    private func postFinderMove(to finder: NSRunningApplication) {
-        let source = CGEventSource(stateID: .hidSystemState)
-        source?.userData = Self.syntheticPasteMarker
+    /// Presses Move Item Here in Finder's menu bar, which works whatever
+    /// shortcut the person gave it. ⌥⌘V, the one it ships with, stands in when
+    /// the item is not found. Off the main thread, as this reads whole menus.
+    private func moveWithFinder(pid: pid_t) {
         let paste = CGKeyCode(FinderCutPasteKeySupport.keyCode(for: .paste))
-        for keyDown in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: paste, keyDown: keyDown)
-            event?.flags = [.maskCommand, .maskAlternate]
-            event?.postToPid(finder.processIdentifier)
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let item = Self.menuBarMoveItem(pid: pid) {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                return
+            }
+            let source = CGEventSource(stateID: .hidSystemState)
+            source?.userData = Self.syntheticPasteMarker
+            for keyDown in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: paste, keyDown: keyDown)
+                event?.flags = [.maskCommand, .maskAlternate]
+                event?.postToPid(pid)
+            }
         }
+    }
+
+    private static func menuBarMoveItem(pid: pid_t) -> AXUIElement? {
+        guard let bar = read(AXUIElementCreateApplication(pid), "AXMenuBar"),
+              CFGetTypeID(bar) == AXUIElementGetTypeID()
+        else { return nil }
+        for title in children(of: bar as! AXUIElement) {
+            for menu in children(of: title) {
+                if let item = children(of: menu).first(where: { isItem(.moveHere, $0) }) { return item }
+            }
+        }
+        return nil
+    }
+
+    /// A busy Finder must not hold a read for the default timeout.
+    private static func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(element, 0.35)
+        return try? AccessibilityRead.attribute(element, name)
+    }
+
+    private static func children(of element: AXUIElement) -> [AXUIElement] {
+        read(element, "AXChildren") as? [AXUIElement] ?? []
+    }
+
+    private static func isItem(_ item: FinderCutPasteMenuItem, _ element: AXUIElement) -> Bool {
+        item.matches(identifier: read(element, "AXIdentifier") as? String,
+                     isEnabled: read(element, "AXEnabled") as? Bool)
     }
 
     /// Finder does not report how its move ends, and the person can cancel it.
@@ -435,25 +470,15 @@ final class FinderCutPaste: ObservableObject {
     /// is on anything else, or the menu cannot move.
     private static func moveItem(forPasteAt point: CGPoint, pid: pid_t,
                                  pending: () -> Bool) -> AXUIElement? {
-        // A busy Finder must not hold the main thread for the default timeout.
-        // Asking Finder alone also keeps other apps out of the wait.
-        func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-            AXUIElementSetMessagingTimeout(element, 0.35)
-            return try? AccessibilityRead.attribute(element, name)
-        }
-        func isItem(_ item: FinderCutPasteMenuItem, _ element: AXUIElement) -> Bool {
-            item.matches(identifier: read(element, "AXIdentifier") as? String,
-                         isEnabled: read(element, "AXEnabled") as? Bool)
-        }
+        // Asking Finder alone keeps other apps out of the wait.
         let finder = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(finder, 0.35)
         var found: AXUIElement?
         guard AXUIElementCopyElementAtPosition(finder, Float(point.x), Float(point.y), &found) == .success,
               let clicked = found, isItem(.paste, clicked),
-              let menu = read(clicked, "AXParent"), CFGetTypeID(menu) == AXUIElementGetTypeID(),
-              let items = read(menu as! AXUIElement, "AXChildren") as? [AXUIElement]
+              let menu = read(clicked, "AXParent"), CFGetTypeID(menu) == AXUIElementGetTypeID()
         else { return nil }
-        return items.first { pending() && isItem(.moveHere, $0) }
+        return children(of: menu as! AXUIElement).first { pending() && isItem(.moveHere, $0) }
     }
 
     // MARK: - Paste image as file

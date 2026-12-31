@@ -1984,6 +1984,19 @@ enum PointerInputFeatureTests {
             NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotWriteToFile)),
                "an unrelated error domain stays a plain failure")
 
+        // Paste in a Finder menu moves cut files (issue #3961). Finder's
+        // Paste Item Exactly sits beside both and stays a paste.
+        suite.expect(FinderCutPasteMenuItem.paste.matches(identifier: "paste:", isEnabled: true)
+                     && FinderCutPasteMenuItem.moveHere.matches(identifier: "cmdMoveItemsHere:", isEnabled: true),
+                     "Finder's Paste and Move Item Here are recognized by identifier")
+        suite.expect(!FinderCutPasteMenuItem.paste.matches(identifier: "cmdPasteExactly:", isEnabled: true)
+                     && !FinderCutPasteMenuItem.paste.matches(identifier: "cmdMoveItemsHere:", isEnabled: true)
+                     && !FinderCutPasteMenuItem.paste.matches(identifier: nil, isEnabled: true),
+                     "a click on any other Finder menu item is left alone")
+        suite.expect(!FinderCutPasteMenuItem.moveHere.matches(identifier: "cmdMoveItemsHere:", isEnabled: false)
+                     && !FinderCutPasteMenuItem.moveHere.matches(identifier: "cmdMoveItemsHere:", isEnabled: nil),
+                     "a Move Item Here that Finder has disabled is never pressed")
+
         // Finder Cut & Paste follows the keyboard layout (issue #4683).
         typealias CutPasteKeys = FinderCutPasteKeySupport
         if let dvorak = testLayoutData(for: "com.apple.keylayout.Dvorak"),

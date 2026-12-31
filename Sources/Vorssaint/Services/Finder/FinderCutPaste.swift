@@ -10,7 +10,8 @@ import SwiftUI
 /// Cut and paste for files in Finder: ⌘X marks the current selection, ⌘V moves
 /// it into the folder you're viewing. A global event tap claims those two
 /// shortcuts only while Finder is frontmost and no text field is being edited,
-/// so renaming and text editing keep working untouched.
+/// so renaming and text editing keep working untouched. Clicking Paste in a
+/// Finder menu after a cut presses Finder's own Move Item Here instead.
 ///
 /// The decision to swallow a keystroke is made synchronously (in-memory marks +
 /// the pasteboard change count + a fast Accessibility role check); the slow
@@ -48,7 +49,12 @@ final class FinderCutPaste: ObservableObject {
     }
 
     /// Files currently held for a move; drives the feedback HUD.
-    @Published private(set) var marked: [MarkedItem] = []
+    @Published private(set) var marked: [MarkedItem] = [] {
+        didSet {
+            let holdsCut = !marked.isEmpty
+            tapLifecycleLock.withLock { watchesMenuClicks = holdsCut }
+        }
+    }
     /// Set briefly after a paste so the HUD can confirm the move.
     @Published private(set) var lastResult: MoveResult?
     /// Set only while a cross-volume move is running; nil for instant moves.
@@ -68,9 +74,14 @@ final class FinderCutPaste: ObservableObject {
     private var tapThread: Thread?
     private var shouldStopTapThread = false
     private var pendingTapRestart = false
+    /// Lets the tap thread pass every click straight through while nothing is cut.
+    private var watchesMenuClicks = false
     private var panel: NSPanel?
     private var resultDismiss: DispatchWorkItem?
     private var operationGeneration = 0
+    /// The cut Finder was asked to move from a menu. It is still Finder's to
+    /// move while this matches `operationGeneration`.
+    private var finderMoveGeneration: Int?
     private var moveInProgress = false
     private var cutPasteEnabled = false
     private var showHUD = true
@@ -204,7 +215,10 @@ final class FinderCutPaste: ObservableObject {
                 return
             }
 
+            // A menu acts on the button's release, whichever button opened it.
             let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+                | CGEventMask(1 << CGEventType.rightMouseUp.rawValue)
             guard let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
@@ -267,6 +281,16 @@ final class FinderCutPaste: ObservableObject {
             }
             return Unmanaged.passUnretained(event)
         }
+        if type == .leftMouseUp || type == .rightMouseUp {
+            guard tapLifecycleLock.withLock({ watchesMenuClicks }) else {
+                return Unmanaged.passUnretained(event)
+            }
+            let point = event.location
+            let consumed = MainThreadGate.mainQueue.runDeciding { pending, commit in
+                self.handleMenuClick(at: point, pending: pending, commit: commit)
+            }
+            return consumed ? nil : Unmanaged.passUnretained(event)
+        }
         guard type == .keyDown,
               event.getIntegerValueField(.eventSourceUserData) != Self.syntheticPasteMarker
         else { return Unmanaged.passUnretained(event) }
@@ -303,10 +327,7 @@ final class FinderCutPaste: ObservableObject {
         guard AXIsProcessTrusted(), pending(), !shouldPassThroughShortcut(), pending() else { return }
 
         func confirm(consume: Bool) -> Bool {
-            NSWorkspace.shared.frontmostApplication == finder
-                && SessionActivity.shared.isActive && generation == operationGeneration
-                && tapLifecycleLock.withLock { tap != nil && !shouldStopTapThread }
-                && commit(consume)
+            isCurrent(finder: finder, generation: generation) && commit(consume)
         }
 
         switch command {
@@ -323,7 +344,13 @@ final class FinderCutPaste: ObservableObject {
             let count = NSPasteboard.general.changeCount
             if hasCut, count == markedChangeCount {
                 guard cutPasteEnabled, confirm(consume: true) else { return }
-                if !moveInProgress { pasteAsync() }
+                if finderMoveGeneration == generation {
+                    // Finder may still be moving these files, or the person
+                    // canceled it. Finder can tell, so the paste goes to it.
+                    moveWithFinder(pid: finder.processIdentifier)
+                } else if !moveInProgress {
+                    pasteAsync()
+                }
                 return
             }
             let pasteImage = canPasteImage
@@ -335,6 +362,123 @@ final class FinderCutPaste: ObservableObject {
             // after handing the same count to the image reader.
             if hasCut { clearMarks() }
         }
+    }
+
+    private func isCurrent(finder: NSRunningApplication, generation: Int) -> Bool {
+        NSWorkspace.shared.frontmostApplication == finder
+            && SessionActivity.shared.isActive && generation == operationGeneration
+            && tapLifecycleLock.withLock { tap != nil && !shouldStopTapThread }
+    }
+
+    // MARK: - Paste from a menu
+
+    /// Finder knows nothing of the cut, so its Paste would copy the files
+    /// (issue #3961). Its Move Item Here sits hidden in the same menu and
+    /// knows which folder the menu was opened for, so that one is pressed.
+    private func handleMenuClick(at point: CGPoint, pending: () -> Bool, commit: (Bool) -> Bool) {
+        guard cutPasteEnabled, !marked.isEmpty, !moveInProgress,
+              Permissions.shared.accessibility, SessionActivity.shared.isActive,
+              let finder = NSWorkspace.shared.frontmostApplication,
+              finder.bundleIdentifier == Self.finderBundleID
+        else { return }
+        let generation = operationGeneration
+        guard AXIsProcessTrusted(), pending(),
+              let moveItem = Self.moveItem(forPasteAt: point, pid: finder.processIdentifier, pending: pending),
+              NSPasteboard.general.changeCount == markedChangeCount,
+              isCurrent(finder: finder, generation: generation), commit(true)
+        else { return }
+        // A retry after a canceled move keeps the watch it already has.
+        if finderMoveGeneration != generation {
+            finderMoveGeneration = generation
+            watchFinderMove(generation: generation)
+        }
+        // Off the main thread, so the tap is not held while Finder answers.
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = AXUIElementPerformAction(moveItem, kAXPressAction as CFString)
+        }
+    }
+
+    /// Presses Move Item Here in Finder's menu bar, which works whatever
+    /// shortcut the person gave it. ⌥⌘V, the one it ships with, stands in when
+    /// the item is not found. Off the main thread, as this reads whole menus.
+    private func moveWithFinder(pid: pid_t) {
+        let paste = CGKeyCode(FinderCutPasteKeySupport.keyCode(for: .paste))
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let item = Self.menuBarMoveItem(pid: pid) {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                return
+            }
+            let source = CGEventSource(stateID: .hidSystemState)
+            source?.userData = Self.syntheticPasteMarker
+            for keyDown in [true, false] {
+                let event = CGEvent(keyboardEventSource: source, virtualKey: paste, keyDown: keyDown)
+                event?.flags = [.maskCommand, .maskAlternate]
+                event?.postToPid(pid)
+            }
+        }
+    }
+
+    private static func menuBarMoveItem(pid: pid_t) -> AXUIElement? {
+        guard let bar = read(AXUIElementCreateApplication(pid), "AXMenuBar"),
+              CFGetTypeID(bar) == AXUIElementGetTypeID()
+        else { return nil }
+        for title in children(of: bar as! AXUIElement) {
+            for menu in children(of: title) {
+                if let item = children(of: menu).first(where: { isItem(.moveHere, $0) }) { return item }
+            }
+        }
+        return nil
+    }
+
+    /// A busy Finder must not hold a read for the default timeout.
+    private static func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(element, 0.35)
+        return try? AccessibilityRead.attribute(element, name)
+    }
+
+    private static func children(of element: AXUIElement) -> [AXUIElement] {
+        read(element, "AXChildren") as? [AXUIElement] ?? []
+    }
+
+    private static func isItem(_ item: FinderCutPasteMenuItem, _ element: AXUIElement) -> Bool {
+        item.matches(identifier: read(element, "AXIdentifier") as? String,
+                     isEnabled: read(element, "AXEnabled") as? Bool)
+    }
+
+    /// Finder does not report how its move ends, and the person can cancel it.
+    /// A file stays cut until it has left its folder. The clipboard is emptied
+    /// after the last one, or another Paste would make a stray file from it.
+    private func watchFinderMove(generation: Int) {
+        guard generation == operationGeneration, !marked.isEmpty else { return }
+        let items = marked
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + CutPasteProgressSupport.pollInterval) { [weak self] in
+            let left = items.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+            DispatchQueue.main.async {
+                guard let self, generation == self.operationGeneration else { return }
+                guard !left.isEmpty else { self.cancelPendingCut(); return }
+                if left.count < items.count {
+                    self.marked = left
+                    self.refreshPanel()
+                }
+                self.watchFinderMove(generation: generation)
+            }
+        }
+    }
+
+    /// The Move Item Here beside the Paste item at `point`. Nil when the click
+    /// is on anything else, or the menu cannot move.
+    private static func moveItem(forPasteAt point: CGPoint, pid: pid_t,
+                                 pending: () -> Bool) -> AXUIElement? {
+        // Asking Finder alone keeps other apps out of the wait.
+        let finder = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(finder, 0.35)
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(finder, Float(point.x), Float(point.y), &found) == .success,
+              let clicked = found, isItem(.paste, clicked),
+              let menu = read(clicked, "AXParent"), CFGetTypeID(menu) == AXUIElementGetTypeID()
+        else { return nil }
+        return children(of: menu as! AXUIElement).first { pending() && isItem(.moveHere, $0) }
     }
 
     // MARK: - Paste image as file

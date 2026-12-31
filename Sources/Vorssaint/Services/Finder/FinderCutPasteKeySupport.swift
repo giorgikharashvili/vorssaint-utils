@@ -69,3 +69,14 @@ enum FinderCutPasteKeySupport {
                                       label: label)
     }
 }
+
+/// The Finder menu items a paste of cut files needs, told apart by the
+/// identifier Finder gives them, which does not change with the language.
+enum FinderCutPasteMenuItem: String {
+    case paste = "paste:"
+    case moveHere = "cmdMoveItemsHere:"
+
+    func matches(identifier: String?, isEnabled: Bool?) -> Bool {
+        identifier == rawValue && isEnabled == true
+    }
+}

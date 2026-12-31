@@ -374,62 +374,61 @@ final class FinderCutPaste: ObservableObject {
         else { return }
         let generation = operationGeneration
         guard AXIsProcessTrusted(), pending(),
-              let moveItem = Self.moveItem(forPasteAt: point, pid: finder.processIdentifier),
+              let moveItem = Self.moveItem(forPasteAt: point, pid: finder.processIdentifier, pending: pending),
               NSPasteboard.general.changeCount == markedChangeCount,
               isCurrent(finder: finder, generation: generation), commit(true)
         else { return }
         // Off the main thread, so the tap is not held while Finder answers.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let accepted = AXUIElementPerformAction(moveItem, kAXPressAction as CFString) == .success
-            DispatchQueue.main.async {
-                guard accepted, let self, generation == self.operationGeneration else { return }
-                let urls = self.marked.map(\.url)
-                let changeCount = self.markedChangeCount
-                self.clearMarks()
-                self.emptyClipboard(onceGone: urls, changeCount: changeCount)
-            }
+            _ = AXUIElementPerformAction(moveItem, kAXPressAction as CFString)
+            DispatchQueue.main.async { self?.watchFinderMove(generation: generation) }
         }
     }
 
-    /// Finder accepts the move before it reads the clipboard, so the files stay
-    /// on it until they have left. Left there for good, another Paste would
-    /// make a stray file from their old location. Gives up after a minute.
-    private func emptyClipboard(onceGone urls: [URL], changeCount: Int, checksLeft: Int = 120) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            let gone = !urls.contains { FileManager.default.fileExists(atPath: $0.path) }
+    /// Finder does not report how its move ends, and the person can cancel it.
+    /// A file stays cut until it has left its folder. The clipboard is emptied
+    /// after the last one, or another Paste would make a stray file from it.
+    private func watchFinderMove(generation: Int) {
+        guard generation == operationGeneration, !marked.isEmpty else { return }
+        let items = marked
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + CutPasteProgressSupport.pollInterval) { [weak self] in
+            let left = items.filter { FileManager.default.fileExists(atPath: $0.url.path) }
             DispatchQueue.main.async {
-                guard NSPasteboard.general.changeCount == changeCount else { return }
-                if gone {
-                    NSPasteboard.general.clearContents()
-                } else if checksLeft > 1 {
-                    self?.emptyClipboard(onceGone: urls, changeCount: changeCount, checksLeft: checksLeft - 1)
+                guard let self, generation == self.operationGeneration else { return }
+                guard !left.isEmpty else { self.cancelPendingCut(); return }
+                if left.count < items.count {
+                    self.marked = left
+                    self.refreshPanel()
                 }
+                self.watchFinderMove(generation: generation)
             }
         }
     }
 
     /// The Move Item Here beside the Paste item at `point`. Nil when the click
     /// is on anything else, or the menu cannot move.
-    private static func moveItem(forPasteAt point: CGPoint, pid: pid_t) -> AXUIElement? {
-        var found: AXUIElement?
-        var owner: pid_t = 0
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
-                                               Float(point.x), Float(point.y), &found) == .success,
-              let clicked = found,
-              AXUIElementGetPid(clicked, &owner) == .success, owner == pid
-        else { return nil }
-        AXUIElementSetMessagingTimeout(clicked, 0.35)
-
-        func isItem(_ item: FinderCutPasteMenuItem, _ element: AXUIElement) -> Bool {
-            item.matches(identifier: (try? AccessibilityRead.attribute(element, "AXIdentifier")) as? String,
-                         isEnabled: (try? AccessibilityRead.attribute(element, "AXEnabled")) as? Bool)
+    private static func moveItem(forPasteAt point: CGPoint, pid: pid_t,
+                                 pending: () -> Bool) -> AXUIElement? {
+        // A busy Finder must not hold the main thread for the default timeout.
+        // Asking Finder alone also keeps other apps out of the wait.
+        func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+            AXUIElementSetMessagingTimeout(element, 0.35)
+            return try? AccessibilityRead.attribute(element, name)
         }
-        guard isItem(.paste, clicked),
-              let menu = try? AccessibilityRead.attribute(clicked, "AXParent"),
-              CFGetTypeID(menu) == AXUIElementGetTypeID(),
-              let items = (try? AccessibilityRead.attribute(menu as! AXUIElement, "AXChildren")) as? [AXUIElement]
+        func isItem(_ item: FinderCutPasteMenuItem, _ element: AXUIElement) -> Bool {
+            item.matches(identifier: read(element, "AXIdentifier") as? String,
+                         isEnabled: read(element, "AXEnabled") as? Bool)
+        }
+        let finder = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(finder, 0.35)
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(finder, Float(point.x), Float(point.y), &found) == .success,
+              let clicked = found, isItem(.paste, clicked),
+              let menu = read(clicked, "AXParent"), CFGetTypeID(menu) == AXUIElementGetTypeID(),
+              let items = read(menu as! AXUIElement, "AXChildren") as? [AXUIElement]
         else { return nil }
-        return items.first { isItem(.moveHere, $0) }
+        return items.first { pending() && isItem(.moveHere, $0) }
     }
 
     // MARK: - Paste image as file

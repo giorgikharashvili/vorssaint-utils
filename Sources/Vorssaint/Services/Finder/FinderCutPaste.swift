@@ -383,7 +383,27 @@ final class FinderCutPaste: ObservableObject {
             let accepted = AXUIElementPerformAction(moveItem, kAXPressAction as CFString) == .success
             DispatchQueue.main.async {
                 guard accepted, let self, generation == self.operationGeneration else { return }
+                let urls = self.marked.map(\.url)
+                let changeCount = self.markedChangeCount
                 self.clearMarks()
+                self.emptyClipboard(onceGone: urls, changeCount: changeCount)
+            }
+        }
+    }
+
+    /// Finder accepts the move before it reads the clipboard, so the files stay
+    /// on it until they have left. Left there for good, another Paste would
+    /// make a stray file from their old location. Gives up after a minute.
+    private func emptyClipboard(onceGone urls: [URL], changeCount: Int, checksLeft: Int = 120) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            let gone = !urls.contains { FileManager.default.fileExists(atPath: $0.path) }
+            DispatchQueue.main.async {
+                guard NSPasteboard.general.changeCount == changeCount else { return }
+                if gone {
+                    NSPasteboard.general.clearContents()
+                } else if checksLeft > 1 {
+                    self?.emptyClipboard(onceGone: urls, changeCount: changeCount, checksLeft: checksLeft - 1)
+                }
             }
         }
     }
